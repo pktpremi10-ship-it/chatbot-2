@@ -489,6 +489,7 @@ app.post(
     const provider =
       req.body?.provider === 'ollama' ||
       req.body?.provider === 'gemini' ||
+      req.body?.provider === 'azure_openai' ||
       req.body?.provider === 'openai_compatible'
         ? req.body.provider
         : 'ollama';
@@ -504,6 +505,10 @@ app.post(
       typeof req.body?.defaultModel === 'string' ? req.body.defaultModel.trim() : '';
     const embeddingModel =
       typeof req.body?.embeddingModel === 'string' ? req.body.embeddingModel.trim() : '';
+    const apiVersion =
+      typeof req.body?.apiVersion === 'string' && req.body.apiVersion.trim()
+        ? req.body.apiVersion.trim()
+        : '2024-10-21';
     const testImmediately = Boolean(req.body?.testConnection);
 
     if (name.length < 2) {
@@ -514,6 +519,20 @@ app.post(
       res.status(400).json({ error: 'Provide a valid API key for BYOK mode.' });
       return;
     }
+    if (provider === 'azure_openai') {
+      if (!endpoint || !endpoint.startsWith('http')) {
+        res.status(400).json({ error: 'Provide your Azure OpenAI Resource Endpoint URL (e.g. https://my-resource.openai.azure.com).' });
+        return;
+      }
+      if (!defaultModel) {
+        res.status(400).json({ error: 'Provide your Azure OpenAI Deployment Name (e.g. gpt-4o).' });
+        return;
+      }
+      if (apiKey.length < 8) {
+        res.status(400).json({ error: 'Provide a valid Azure OpenAI API Key.' });
+        return;
+      }
+    }
 
     const encryptedKey = authMode === 'byok' && apiKey ? encryptSecret(apiKey) : null;
     const keyHint =
@@ -522,6 +541,9 @@ app.post(
         : authMode === 'byok'
           ? maskApiKey(apiKey)
           : 'Managed Server Key';
+    const capabilitiesJson = JSON.stringify(
+      provider === 'azure_openai' ? { apiVersion } : {}
+    );
 
     let status = 'untested';
     let lastTestedAt: string | null = null;
@@ -535,6 +557,7 @@ app.post(
       endpoint: endpoint || (provider === 'ollama' ? process.env.OLLAMA_BASE_URL || 'http://ollama:11434' : null),
       default_model: defaultModel,
       embedding_model: embeddingModel,
+      capabilities_json: capabilitiesJson,
     };
 
     if (testImmediately) {
@@ -549,8 +572,8 @@ app.post(
     const now = new Date().toISOString();
     db.prepare(
       `INSERT INTO model_connections
-        (id, workspace_id, name, provider, auth_mode, encrypted_api_key, key_hint, endpoint, default_model, embedding_model, status, last_tested_at, last_error, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        (id, workspace_id, name, provider, auth_mode, encrypted_api_key, key_hint, endpoint, default_model, embedding_model, capabilities_json, status, last_tested_at, last_error, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       id,
       auth.workspace.id,
@@ -562,6 +585,7 @@ app.post(
       tempRecord.endpoint,
       defaultModel,
       embeddingModel,
+      capabilitiesJson,
       status,
       lastTestedAt,
       lastError,
@@ -570,7 +594,7 @@ app.post(
 
     const created = db
       .prepare(
-        `SELECT id, workspace_id, name, provider, auth_mode, key_hint, endpoint, default_model, embedding_model, status, last_tested_at, last_error, created_at
+        `SELECT id, workspace_id, name, provider, auth_mode, key_hint, endpoint, default_model, embedding_model, capabilities_json, status, last_tested_at, last_error, created_at
          FROM model_connections WHERE id = ?`
       )
       .get(id);
@@ -602,14 +626,26 @@ app.patch('/api/models/:id', requireAuth, (req: AuthRequest, res: Response) => {
     typeof req.body?.embeddingModel === 'string'
       ? req.body.embeddingModel.trim()
       : String(existing.embedding_model ?? '');
+  const apiKey = typeof req.body?.apiKey === 'string' ? req.body.apiKey.trim() : '';
+  const encryptedKey = apiKey ? encryptSecret(apiKey) : (existing.encrypted_api_key as string | null);
+  const keyHint = apiKey ? maskApiKey(apiKey) : (existing.key_hint as string | null);
+  let capabilitiesJson = String(existing.capabilities_json ?? '{}');
+  if (typeof req.body?.apiVersion === 'string' && req.body.apiVersion.trim()) {
+    try {
+      const prevCap = JSON.parse(capabilitiesJson) as Record<string, unknown>;
+      capabilitiesJson = JSON.stringify({ ...prevCap, apiVersion: req.body.apiVersion.trim() });
+    } catch {
+      capabilitiesJson = JSON.stringify({ apiVersion: req.body.apiVersion.trim() });
+    }
+  }
 
   db.prepare(
-    `UPDATE model_connections SET endpoint = ?, default_model = ?, embedding_model = ? WHERE id = ? AND workspace_id = ?`
-  ).run(endpoint, defaultModel, embeddingModel, req.params.id, req.auth!.workspace.id);
+    `UPDATE model_connections SET endpoint = ?, default_model = ?, embedding_model = ?, encrypted_api_key = ?, key_hint = ?, capabilities_json = ? WHERE id = ? AND workspace_id = ?`
+  ).run(endpoint, defaultModel, embeddingModel, encryptedKey, keyHint, capabilitiesJson, req.params.id, req.auth!.workspace.id);
 
   const updated = db
     .prepare(
-      `SELECT id, workspace_id, name, provider, auth_mode, key_hint, endpoint, default_model, embedding_model, status, last_tested_at, last_error, created_at
+      `SELECT id, workspace_id, name, provider, auth_mode, key_hint, endpoint, default_model, embedding_model, capabilities_json, status, last_tested_at, last_error, created_at
        FROM model_connections WHERE id = ?`
     )
     .get(req.params.id);
@@ -779,7 +815,7 @@ app.post('/api/chatbots', requireAuth, async (req: AuthRequest, res: Response) =
   const language =
     typeof req.body?.language === 'string' && req.body.language.trim()
       ? req.body.language.trim()
-      : 'English';
+      : 'Indonesian';
   const style =
     typeof req.body?.style === 'string' && req.body.style.trim()
       ? req.body.style.trim()
@@ -910,6 +946,21 @@ app.post('/api/chatbots', requireAuth, async (req: AuthRequest, res: Response) =
     JSON.stringify({ accentColor: '#1D4ED8', position: 'bottom-right', allowedDomains: ['localhost', '127.0.0.1'] }),
     now
   );
+
+  if (req.body?.importSampleLogis === true) {
+    const samplePath = path.resolve(process.cwd(), 'logis.xlsx');
+    if (fs.existsSync(samplePath)) {
+      const buffer = fs.readFileSync(samplePath);
+      await ingestUploadedKnowledgeFile({
+        workspaceId: auth.workspace.id,
+        chatbotId: id,
+        fileName: 'logis.xlsx',
+        mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        buffer,
+        title: 'LOGis Operations & Administration QnA (logis.xlsx)',
+      });
+    }
+  }
 
   recordAudit(auth.workspace.id, auth.user.id, 'chatbot.created', 'chatbot', id, { name });
   const created = db.prepare(`SELECT * FROM chatbots WHERE id = ?`).get(id);
@@ -1195,6 +1246,34 @@ app.post('/api/chatbots/:id/knowledge', requireAuth, async (req: AuthRequest, re
   res.status(201).json(result);
 });
 
+app.post('/api/knowledge/import-sample-logis', requireAuth, async (req: AuthRequest, res: Response) => {
+  const auth = req.auth!;
+  const chatbotId = typeof req.body?.chatbotId === 'string' ? req.body.chatbotId : '';
+  const samplePath = path.resolve(process.cwd(), 'logis.xlsx');
+  if (!chatbotId) {
+    res.status(400).json({ error: 'Select a target chatbot.' });
+    return;
+  }
+  if (!fs.existsSync(samplePath)) {
+    res.status(404).json({ error: 'logis.xlsx sample file not found in workspace.' });
+    return;
+  }
+  try {
+    const buffer = fs.readFileSync(samplePath);
+    const result = await ingestUploadedKnowledgeFile({
+      workspaceId: auth.workspace.id,
+      chatbotId,
+      fileName: 'logis.xlsx',
+      mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      buffer,
+      title: 'LOGis Operations & Administration QnA (logis.xlsx)',
+    });
+    res.status(201).json(result);
+  } catch (err: unknown) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to import logis.xlsx.' });
+  }
+});
+
 app.get('/api/knowledge/:itemId/chunks', requireAuth, (req: AuthRequest, res: Response) => {
   const db = getDb();
   const workspaceId = req.auth!.workspace.id;
@@ -1295,7 +1374,8 @@ app.post('/api/chatbots/:id/playground', requireAuth, async (req: AuthRequest, r
         mc.auth_mode AS mc_auth_mode,
         mc.encrypted_api_key AS mc_encrypted_api_key,
         mc.endpoint AS mc_endpoint,
-        mc.default_model AS mc_default_model
+        mc.default_model AS mc_default_model,
+        mc.capabilities_json AS mc_capabilities_json
        FROM chatbots c
        LEFT JOIN model_connections mc ON mc.id = c.model_connection_id
        WHERE c.id = ? AND c.workspace_id = ?`
@@ -1315,6 +1395,7 @@ app.post('/api/chatbots/:id/playground', requireAuth, async (req: AuthRequest, r
         encrypted_api_key: (row.mc_encrypted_api_key as string | null) ?? null,
         endpoint: (row.mc_endpoint as string | null) ?? (process.env.OLLAMA_BASE_URL || 'http://ollama:11434'),
         default_model: String(row.mc_default_model || ''),
+        capabilities_json: (row.mc_capabilities_json as string | undefined) ?? '{}',
       }
     : {
         id: 'default-ollama',
@@ -1545,7 +1626,8 @@ app.post('/api/widget/:publicBotId/chat', async (req: Request, res: Response) =>
         mc.auth_mode AS mc_auth_mode,
         mc.encrypted_api_key AS mc_encrypted_api_key,
         mc.endpoint AS mc_endpoint,
-        mc.default_model AS mc_default_model
+        mc.default_model AS mc_default_model,
+        mc.capabilities_json AS mc_capabilities_json
        FROM chatbots c
        LEFT JOIN model_connections mc ON mc.id = c.model_connection_id
        WHERE c.public_bot_id = ?`
@@ -1588,6 +1670,7 @@ app.post('/api/widget/:publicBotId/chat', async (req: Request, res: Response) =>
         encrypted_api_key: (row.mc_encrypted_api_key as string | null) ?? null,
         endpoint: (row.mc_endpoint as string | null) ?? (process.env.OLLAMA_BASE_URL || 'http://ollama:11434'),
         default_model: String(row.mc_default_model || ''),
+        capabilities_json: (row.mc_capabilities_json as string | undefined) ?? '{}',
       }
     : {
         id: 'default-ollama',
@@ -2479,7 +2562,9 @@ app.post('/api/evaluations/run', requireAuth, async (req: AuthRequest, res: Resp
           .get(connId, req.auth!.workspace.id) as ProviderConnectionRecord | undefined)
       : (db
           .prepare(
-            `SELECT * FROM model_connections WHERE workspace_id = ? AND provider = 'ollama' ORDER BY created_at ASC LIMIT 1`
+            `SELECT * FROM model_connections
+             WHERE workspace_id = ?
+             ORDER BY CASE WHEN status = 'connected' THEN 0 ELSE 1 END, created_at ASC LIMIT 1`
           )
           .get(req.auth!.workspace.id) as ProviderConnectionRecord | undefined);
     if (!connection) {
@@ -2559,7 +2644,64 @@ app.post('/api/system/backup', requireAuth, (_req: AuthRequest, res: Response) =
 // VITE DEV / PRODUCTION STATIC HOSTING
 // ============================================================================
 
+async function ensureSampleLogisSeeded() {
+  if (process.env.NODE_ENV === 'test') return;
+  const db = getDb();
+  const ws = db.prepare(`SELECT id FROM workspaces ORDER BY created_at ASC LIMIT 1`).get() as
+    | { id: string }
+    | undefined;
+  if (!ws) return;
+
+  // Upgrade unmodified legacy English starter welcome messages to warm Indonesian CS defaults
+  db.prepare(
+    `UPDATE chatbots
+     SET language = 'Indonesian',
+         welcome_message = 'Halo! Saya asisten Customer Support KRESNA. Ada kendala operasional (seperti UJP, POD, pairing, atau tracking) atau pertanyaan yang bisa saya bantu cek sekarang?'
+     WHERE workspace_id = ?
+       AND name = 'KRESNA Support Concierge'
+       AND welcome_message = 'Hello! Ask me anything about our products, policies, or uploaded documents.'`
+  ).run(ws.id);
+
+  db.prepare(
+    `UPDATE chatbots
+     SET language = 'Indonesian',
+         mode = 'simple',
+         welcome_message = 'Halo! Copilot Armada Nusantara siap membantu. Mau cek lokasi unit tertentu (misal B 9102 KRN), ringkasan armada aktif, riwayat trip, atau unit yang sedang silent?'
+     WHERE workspace_id = ?
+       AND name = 'Nusantara Fleet Copilot'
+       AND welcome_message = 'Fleet Copilot ready. Ask for a fleet summary, vehicle location (e.g. B 9102 KRN), daily mileage, or silent units.'`
+  ).run(ws.id);
+
+  const samplePath = path.resolve(process.cwd(), 'logis.xlsx');
+  if (!fs.existsSync(samplePath)) return;
+  const bot = db
+    .prepare(
+      `SELECT id FROM chatbots WHERE workspace_id = ? AND chatbot_type = 'knowledge_faq' ORDER BY created_at ASC LIMIT 1`
+    )
+    .get(ws.id) as { id: string } | undefined;
+  if (!bot) return;
+  const existing = db
+    .prepare(
+      `SELECT id FROM knowledge_items WHERE workspace_id = ? AND chatbot_id = ? AND file_name = 'logis.xlsx' LIMIT 1`
+    )
+    .get(ws.id, bot.id);
+  if (existing) return;
+  const buffer = fs.readFileSync(samplePath);
+  await ingestUploadedKnowledgeFile({
+    workspaceId: ws.id,
+    chatbotId: bot.id,
+    fileName: 'logis.xlsx',
+    mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    buffer,
+    title: 'LOGis Operations & Administration QnA (logis.xlsx)',
+  });
+}
+
 async function start() {
+  await ensureSampleLogisSeeded().catch((err) => {
+    console.warn('[KRESNA] Sample logis.xlsx auto-seed skipped:', err);
+  });
+
   if (!isProduction) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
